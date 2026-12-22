@@ -1,5 +1,5 @@
 //! Agents, their states and movement. Fed by events of real Claude Code sessions.
-use crate::hook::{reply, Event, Reply};
+use crate::hook::{reply, Event, Reply, Kind};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum St {
@@ -43,7 +43,7 @@ pub struct Agent {
     /// Empty for a main agent. A subagent stands at the desk of its agent, at this place.
     sub: String,
     slot: usize,
-    codex: bool,
+    kind: Kind,
     /// Index in `World::floors`.
     pub floor: usize,
     pub pid: u32,
@@ -109,7 +109,7 @@ impl Agent {
             (St::Wait, Some(a)) => (&a.why, a.what.clone()),
             (St::Work, _) if self.now.is_empty() => (&self.title, "Thinking…".into()),
             (St::Work, _) if self.kid() => (&self.title, format!("Subagent · {}", self.now)),
-            (St::Work, _) if self.codex => (&self.title, format!("Codex · {}", self.now)),
+            (St::Work, _) if self.kind != Kind::Claude => (&self.title, format!("{} · {}", self.kind.name(), self.now)),
             (St::Work, _) => (&self.title, self.now.clone()),
             _ => (&self.title, if self.done.is_empty() { self.dir.clone() } else { self.done.clone() }),
         }
@@ -231,8 +231,8 @@ impl World {
             "PreToolUse" => {
                 a.busy |= main;
                 a.held &= !main;
-                if e.codex {
-                    // Codex moved on, so a request left to its own dialog has been answered.
+                if e.kind != Kind::Claude {
+                    // It moved on, so a request left to its own dialog has been answered.
                     a.asks.retain(|q| q.sub != e.sub || q.hook != 0);
                 }
                 // These two wait for the user without a permission request of their own.
@@ -252,7 +252,7 @@ impl World {
                 a.busy |= main;
                 a.asks.retain(|q| q.sub != e.sub);
             }
-            // Only Codex sends this one: it has no event for a whole batch.
+            // From agents that have no event for a whole batch.
             "PostToolUse" => a.asks.retain(|q| q.sub != e.sub || q.hook != 0),
             "SubagentStop" => a.asks.retain(|q| q.sub != e.sub),
             "Stop" | "StopFailure" | "Interrupt" if main => {
@@ -314,7 +314,7 @@ impl World {
             .rev()
             .filter(|&i| {
                 let a = &self.agents[i];
-                !a.gone && (!alive(a.pid) || a.st == St::Rest && now.saturating_sub(a.seen) > STAY || a.kid() && a.st == St::Work && now.saturating_sub(a.seen) > LOST)
+                !a.gone && (a.pid != 0 && !alive(a.pid) || a.pid == 0 && now.saturating_sub(a.seen) > LOST || a.st == St::Rest && now.saturating_sub(a.seen) > STAY || a.kid() && a.st == St::Work && now.saturating_sub(a.seen) > LOST)
             })
             .collect();
         for &i in &out {
@@ -377,7 +377,7 @@ impl World {
         let look = looks().find(|l| self.agents.iter().all(|a| a.kid() || a.shirt != l.0)).or_else(|| looks().find(|l| self.agents.iter().all(|a| !on(a) || a.shirt != l.0)))?;
         let floor = floor.unwrap_or_else(|| self.add_floor(&e.root, &e.dir));
         let mut a = Agent {
-            session: e.session.clone(), sub: String::new(), slot: 0, codex: e.codex, floor, pid: e.pid, seen: 0, busy: true, held: false, asks: vec![], gone: false, dir: e.dir.clone(), named: false, title: e.dir.clone(),
+            session: e.session.clone(), sub: String::new(), slot: 0, kind: e.kind, floor, pid: e.pid, seen: 0, busy: true, held: false, asks: vec![], gone: false, dir: e.dir.clone(), named: false, title: e.dir.clone(),
             now: String::new(), done: String::new(), shirt: look.0, hair: look.1, skin: look.2, style: look.3, st: St::Work, seat, x: DOOR.0, y: DOOR.1, path: vec![], flash: 0,
         };
         if self.animate { a.walk() } else { a.snap() }
@@ -400,7 +400,7 @@ impl World {
         // The shirt of its agent shows whose it is.
         let look = (0..LOOKS.len()).map(|k| LOOKS[(n + k) % LOOKS.len()]).find(|l| l.1 != b.hair)?;
         let mut a = Agent {
-            session: e.session.clone(), sub: e.sub.clone(), slot, codex: e.codex, floor: b.floor, pid: b.pid, seen: 0, busy: true, held: false, asks: vec![], gone: false, dir: b.dir.clone(), named: false, title: "Subagent".into(),
+            session: e.session.clone(), sub: e.sub.clone(), slot, kind: e.kind, floor: b.floor, pid: b.pid, seen: 0, busy: true, held: false, asks: vec![], gone: false, dir: b.dir.clone(), named: false, title: "Subagent".into(),
             now: String::new(), done: String::new(), shirt: b.shirt, hair: look.1, skin: look.2, style: look.3, st: St::Work, seat: b.seat, x: b.x, y: b.y, path: vec![], flash: 0,
         };
         // Many live only for seconds, so they step out from their agent instead of coming from the door.
@@ -589,7 +589,7 @@ mod tests {
         let mut w = World::new();
         ev(&mut w, "UserPromptSubmit", "a", "", "", "");
         let ask = |w: &mut World, hook: u32, cut: bool| {
-            w.event(Event { name: "PermissionRequest".into(), session: "a".into(), what: "ls".into(), hook, cut, ..Default::default() }, 1)
+            w.event(Event { name: "PermissionRequest".into(), session: "a".into(), what: "ls".into(), hook, cut, pid: 7, ..Default::default() }, 1)
         };
         // Pids that cannot exist, so that no real event is touched.
         ask(&mut w, 1, false);
@@ -606,7 +606,7 @@ mod tests {
         assert!(w.check_asks(|_| false));
         assert_eq!(w.agents[0].st, St::Work);
         ask(&mut w, 5, false);
-        w.event(Event { name: "Late".into(), session: "a".into(), hook: 5, ..Default::default() }, 1);
+        w.event(Event { name: "Late".into(), session: "a".into(), hook: 5, pid: 7, ..Default::default() }, 1);
         assert_eq!((w.agents[0].st, w.agents[0].buttons()), (St::Wait, (false, false)));
     }
 
@@ -711,7 +711,7 @@ mod tests {
     fn floors() {
         let mut w = World::new();
         let e = |w: &mut World, name: &str, s: &str, root: &str| {
-            w.event(Event { name: name.into(), session: s.into(), root: root.into(), dir: root.into(), what: "ls".into(), ..Default::default() }, 1)
+            w.event(Event { name: name.into(), session: s.into(), root: root.into(), dir: root.into(), what: "ls".into(), pid: 7, ..Default::default() }, 1)
         };
         w.animate = false;
         for i in 0..6 {
@@ -757,11 +757,11 @@ mod tests {
         w.pin([("E:\\A", "A"), ("E:\\B", "B"), ("e:\\a", "A")].into_iter());
         assert_eq!((w.floors.len(), w.floor_of("E:\\b")), (2, Some(1)));
         w.go(1);
-        w.event(Event { name: "UserPromptSubmit".into(), session: "s".into(), root: "E:\\a".into(), dir: "A".into(), ..Default::default() }, 1);
+        w.event(Event { name: "UserPromptSubmit".into(), session: "s".into(), root: "E:\\a".into(), dir: "A".into(), pid: 7, ..Default::default() }, 1);
         assert_eq!((w.floors.len(), w.agents[0].floor), (2, 0));
         w.pin([("E:\\B", "B")].into_iter());
         assert_eq!(w.floors.len(), 2); // someone is still there
-        w.event(Event { name: "SessionEnd".into(), session: "s".into(), ..Default::default() }, 1);
+        w.event(Event { name: "SessionEnd".into(), session: "s".into(), pid: 7, ..Default::default() }, 1);
         assert_eq!((w.floors.len(), w.at), (1, 0));
         w.pin(std::iter::empty());
         assert!(w.floors.is_empty());

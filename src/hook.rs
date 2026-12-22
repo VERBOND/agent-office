@@ -6,6 +6,9 @@
 //! Codex runs `agent-office.exe hook codex` through PowerShell with nearly the same events. It
 //! shows its dialog only after the hook ends, so there the hook steps aside as soon as the user
 //! looks at the Codex window.
+//!
+//! The others run `agent-office.exe hook <name>`; `Kind::event` brings their events to the names of
+//! Claude Code.
 use crate::ui::wide;
 use std::io::{Read, Seek, SeekFrom};
 use std::ptr::null;
@@ -25,6 +28,96 @@ const PATIENCE_CODEX: u32 = 600 * 1000;
 const ASK_MAX: usize = 600;
 pub const RUN: &str = "Wants to run a command";
 const SEP: char = '\x1f';
+
+/// The agents that can walk into the office.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Kind {
+    #[default]
+    Claude,
+    Codex,
+    Gemini,
+    Copilot,
+    Cursor,
+    Qwen,
+    Grok,
+    OpenCode,
+}
+
+impl Kind {
+    pub const ALL: [Kind; 8] = [Kind::Claude, Kind::Codex, Kind::Gemini, Kind::Copilot, Kind::Cursor, Kind::Qwen, Kind::Grok, Kind::OpenCode];
+
+    pub fn name(self) -> &'static str {
+        ["Claude Code", "Codex", "Gemini CLI", "GitHub Copilot CLI", "Cursor", "Qwen Code", "Grok Build", "OpenCode"][self as usize]
+    }
+
+    /// The word for it on our command line.
+    pub fn arg(self) -> &'static str {
+        ["claude", "codex", "gemini", "copilot", "cursor", "qwen", "grok", "opencode"][self as usize]
+    }
+
+    pub fn from(s: &str) -> Option<Kind> {
+        Kind::ALL.into_iter().find(|k| k.arg() == s)
+    }
+
+    /// Whether a click in the office can answer a permission request.
+    fn answers(self) -> bool {
+        matches!(self, Kind::Claude | Kind::Codex | Kind::Qwen)
+    }
+
+    /// The name Claude Code has for an event. None if it says nothing new.
+    fn event(self, name: &str, j: &Json) -> Option<&'static str> {
+        let status = j.get("status").str();
+        Some(match name.replace('_', "").to_lowercase().as_str() {
+            "userpromptsubmit" | "beforeagent" | "beforesubmitprompt" => "UserPromptSubmit",
+            "pretooluse" | "beforetool" => "PreToolUse",
+            // A hook before the tool would stop these two if it ever failed, so they tell afterwards.
+            "posttooluse" if matches!(self, Kind::Copilot | Kind::Cursor) => "PreToolUse",
+            "posttooluse" | "aftertool" => "PostToolUse",
+            "posttoolbatch" => "PostToolBatch",
+            "permissionrequest" => "PermissionRequest",
+            "notification" if matches!(j.get("notification_type").str(), "ToolPermission" | "permission_prompt") => "PermissionRequest",
+            "subagentstop" => "SubagentStop",
+            "stop" if status == "aborted" => "Interrupt",
+            "stop" if status == "error" => "StopFailure",
+            "stop" | "afteragent" => "Stop",
+            "stopfailure" => "StopFailure",
+            "interrupt" => "Interrupt",
+            "sessionend" => "SessionEnd",
+            _ => return None,
+        })
+    }
+
+    /// Some agents also run the hooks of others. Then their own hook has told us already.
+    fn borrowed(self) -> bool {
+        let has = |k: &str| std::env::var_os(k).is_some();
+        self != Kind::Grok && (has("GROK_HOOK_EVENT") || self != Kind::Cursor && has("CURSOR_VERSION"))
+    }
+}
+
+/// The name Claude Code has for a tool.
+fn tool_name(kind: Kind, s: &str) -> String {
+    if matches!(kind, Kind::Claude | Kind::Codex) {
+        return s.into();
+    }
+    let known = match s.to_lowercase().as_str() {
+        "bash" | "shell" | "powershell" | "run_shell_command" | "run_terminal_command" | "run_terminal_cmd" => "Bash",
+        "read" | "read_file" => "Read",
+        "write" | "write_file" => "Write",
+        "edit" | "replace" | "search_replace" | "multiedit" => "Edit",
+        "grep" | "grep_search" | "search_file_content" => "Grep",
+        "glob" => "Glob",
+        "webfetch" | "web_fetch" => "WebFetch",
+        "websearch" | "web_search" | "google_web_search" => "WebSearch",
+        "agent" | "task" => "Task",
+        "ask_user" | "ask_user_question" | "askuserquestion" | "question" => "AskUserQuestion",
+        _ => "",
+    };
+    match s.strip_prefix("mcp_").filter(|r| !r.starts_with('_')).and_then(|r| r.split_once('_')) {
+        _ if !known.is_empty() => known.into(),
+        Some((server, tool)) => format!("mcp__{server}__{tool}"),
+        None => s.into(),
+    }
+}
 
 #[derive(Default, Debug, PartialEq)]
 pub struct Event {
@@ -48,7 +141,7 @@ pub struct Event {
     pub hook: u32,
     /// `what` is not the whole request.
     pub cut: bool,
-    pub codex: bool,
+    pub kind: Kind,
 }
 
 /// The office's answer to a waiting hook.
@@ -78,23 +171,37 @@ pub fn reply(hook: u32, r: Reply) {
 
 impl Event {
     pub fn pack(&self) -> String {
-        let (pid, hook, cut, codex) = (self.pid.to_string(), self.hook.to_string(), (self.cut as u8).to_string(), (self.codex as u8).to_string());
-        [&self.name, &self.session, &self.sub, &pid, &self.root, &self.dir, &self.title, &self.tool, &self.why, &self.what, &self.text, &hook, &cut, &codex].map(|s| s.replace(SEP, " ")).join("\x1f")
+        let (pid, hook, cut, kind) = (self.pid.to_string(), self.hook.to_string(), (self.cut as u8).to_string(), self.kind.arg().to_string());
+        [&self.name, &self.session, &self.sub, &pid, &self.root, &self.dir, &self.title, &self.tool, &self.why, &self.what, &self.text, &hook, &cut, &kind].map(|s| s.replace(SEP, " ")).join("\x1f")
     }
 
     pub fn unpack(s: &str) -> Option<Event> {
         let v: Vec<String> = s.split(SEP).map(String::from).collect();
-        let [name, session, sub, pid, root, dir, title, tool, why, what, text, hook, cut, codex]: [String; 14] = v.try_into().ok()?;
-        Some(Event { name, session, sub, pid: pid.parse().ok()?, root, dir, title, tool, why, what, text, hook: hook.parse().ok()?, cut: cut == "1", codex: codex == "1" })
+        let [name, session, sub, pid, root, dir, title, tool, why, what, text, hook, cut, kind]: [String; 14] = v.try_into().ok()?;
+        Some(Event { name, session, sub, pid: pid.parse().ok()?, root, dir, title, tool, why, what, text, hook: hook.parse().ok()?, cut: cut == "1", kind: Kind::from(&kind)? })
     }
 
-    fn parse(src: &str, codex: bool) -> Option<Event> {
+    fn parse(src: &str, kind: Kind) -> Option<Event> {
         let j = Json::parse(src)?;
         let get = |k: &str| j.get(k).str();
-        let (name, tool) = (get("hook_event_name").to_string(), get("tool_name").to_string());
-        let (why, mut what) = describe(&tool, j.get("tool_input"));
+        let first = |keys: &[&str]| keys.iter().map(|k| j.get(k).str()).find(|s| !s.is_empty()).unwrap_or("").to_string();
+        let tool = tool_name(kind, &first(&["tool_name", "toolName"]));
+        let mut name = kind.event(&first(&["hook_event_name", "hookEventName"]), &j)?.to_string();
+        // Told afterwards, a question has been answered already.
+        if tool == "AskUserQuestion" && matches!(kind, Kind::Copilot | Kind::Cursor) {
+            name = "PostToolUse".into();
+        }
+        let input = if get("toolName").is_empty() { j.get("tool_input") } else { j.get("toolInput") };
+        // Cursor writes a Windows folder as /c:/work.
+        let cwd = first(&["cwd", "workspaceRoot"]);
+        let cwd = if cwd.is_empty() { j.get("workspace_roots").at(0).str().to_string() } else { cwd };
+        let cwd = if cwd.as_bytes().get(2) == Some(&b':') { cwd.trim_start_matches('/').to_string() } else { cwd };
+        let (mut why, mut what) = describe(&tool, input);
+        if tool.is_empty() && name == "PermissionRequest" {
+            (why, what) = ("Waits for your permission".into(), get("message").into());
+        }
         // While working, the plain description says more than the command itself.
-        let note = j.get("tool_input").get("description").str();
+        let note = input.get("description").str();
         if name == "PreToolUse" {
             what = if tool == "apply_patch" {
                 let files: Vec<&str> = what.lines().filter_map(|l| ["Update", "Add", "Delete"].iter().find_map(|k| l.strip_prefix(&format!("*** {k} File: ")))).map(file).collect();
@@ -111,23 +218,23 @@ impl Event {
         }
         // A request is shown as it is, so that the user knows what the button allows.
         let (what, cut) = if name == "PermissionRequest" { exact(&what) } else { (short(&what, 110), false) };
-        let said = get("last_assistant_message");
+        let said = &first(&["last_assistant_message", "prompt_response", "error_message"]);
         let prompt = get("prompt");
         // Turns that Claude starts by itself carry tagged text, not the user's words.
         let text = if name == "UserPromptSubmit" { if prompt.trim_start().starts_with('<') { "" } else { prompt } } else { said };
         Some(Event {
-            session: Some(get("session_id")).filter(|s| !s.is_empty())?.into(),
+            session: Some(first(&["session_id", "sessionId", "conversation_id"])).filter(|s| !s.is_empty())?,
             sub: get("agent_id").into(),
             pid: 0,
-            root: get("cwd").into(),
-            dir: file(get("cwd")).into(),
+            dir: file(&cwd).into(),
+            root: cwd,
             // A subagent is called by its kind, until its own description is found.
             title: short(if get("agent_id").is_empty() { get("session_title") } else { get("agent_type") }, 60),
             why,
             what,
             cut,
             hook: 0,
-            codex,
+            kind,
             text: short(text, 150),
             name,
             tool,
@@ -183,15 +290,16 @@ fn exact(s: &str) -> (String, bool) {
 /// (what it wants when it must ask, the subject of the action)
 fn describe(tool: &str, i: &Json) -> (String, String) {
     let s = |k: &str| i.get(k).str().to_string();
+    let path = || ["file_path", "notebook_path", "filePath", "absolute_path", "path", "target_file"].map(s).into_iter().find(|p| !p.is_empty()).unwrap_or_default();
     let (why, what) = match tool {
         "" => ("", String::new()),
         "Bash" | "PowerShell" => (RUN, s("command")),
-        "Edit" | "Write" | "NotebookEdit" => ("Wants to change a file", s("file_path") + &s("notebook_path")),
+        "Edit" | "Write" | "NotebookEdit" => ("Wants to change a file", path()),
         "apply_patch" => ("Wants to change files", s("command")),
         "request_user_input" => ("Waits for your answer", i.get("questions").at(0).get("question").str().into()),
-        "Read" => ("Wants to read a file", s("file_path")),
+        "Read" => ("Wants to read a file", path()),
         "Grep" | "Glob" => ("Wants to search the files", s("pattern")),
-        "WebFetch" => ("Wants to open a page", s("url")),
+        "WebFetch" => ("Wants to open a page", s("url") + &s("prompt").chars().take(if s("url").is_empty() { 200 } else { 0 }).collect::<String>()),
         "WebSearch" => ("Wants to search the web", s("query")),
         "Agent" | "Task" => ("Wants to call a helper", s("description")),
         "AskUserQuestion" => ("Waits for your answer", i.get("questions").at(0).get("question").str().into()),
@@ -234,7 +342,12 @@ fn errand(transcript: &str, sub: &str) -> Option<String> {
     Some(short(j.get("description").str(), 60)).filter(|s| !s.is_empty())
 }
 
-pub fn run(codex: bool) {
+pub fn run(kind: Option<Kind>) {
+    let Some(kind) = kind.filter(|k| !k.borrowed()) else { return };
+    if kind == Kind::Cursor {
+        // It waits for a word before it sends the prompt; after other events nobody reads this.
+        print!("{{\"continue\":true}}");
+    }
     unsafe {
         let hwnd = FindWindowW(wide(&crate::name()).as_ptr(), null());
         if hwnd.is_null() {
@@ -242,11 +355,11 @@ pub fn run(codex: bool) {
         }
         let mut src = vec![];
         let _ = std::io::stdin().lock().read_to_end(&mut src);
-        let Some(mut e) = Event::parse(&String::from_utf8_lossy(&src), codex) else { return };
+        let Some(mut e) = Event::parse(String::from_utf8_lossy(&src).trim_start_matches('\u{feff}'), kind) else { return };
         let up = ancestors();
         e.pid = up.first().copied().unwrap_or(0);
         // Claude Code tells where the session was opened; its current folder can wander off.
-        let home = std::env::var("CLAUDE_PROJECT_DIR").ok().filter(|d| !codex && !d.is_empty()).unwrap_or_else(|| std::mem::take(&mut e.root));
+        let home = std::env::var("CLAUDE_PROJECT_DIR").ok().filter(|d| matches!(kind, Kind::Claude | Kind::Qwen) && !d.is_empty()).unwrap_or_else(|| std::mem::take(&mut e.root));
         let root = project(&home);
         if !e.sub.is_empty() {
             if let Some(t) = Json::parse(&String::from_utf8_lossy(&src)).and_then(|j| errand(j.get("transcript_path").str(), &e.sub)) {
@@ -264,11 +377,11 @@ pub fn run(codex: bool) {
             let mut took = 0;
             SendMessageTimeoutW(hwnd, WM_COPYDATA, 0, &c as *const _ as isize, SMTO_ABORTIFHUNG, 500, &mut took) != 0 && took != 0
         };
-        if codex && e.name == "PermissionRequest" && Json::parse(&String::from_utf8_lossy(&src)).is_some_and(|j| auto_review(j.get("transcript_path").str())) {
+        if kind == Kind::Codex && e.name == "PermissionRequest" && Json::parse(&String::from_utf8_lossy(&src)).is_some_and(|j| auto_review(j.get("transcript_path").str())) {
             return;
         }
         // A question or a plan needs more than yes or no: those are answered in Claude Code.
-        if e.name != "PermissionRequest" || matches!(e.tool.as_str(), "AskUserQuestion" | "ExitPlanMode") {
+        if e.name != "PermissionRequest" || !kind.answers() || matches!(e.tool.as_str(), "AskUserQuestion" | "ExitPlanMode") {
             send(&e);
             return;
         }
@@ -287,7 +400,7 @@ pub fn run(codex: bool) {
         }
         let start = GetTickCount64();
         let result = loop {
-            let (step, max) = if codex { (250, PATIENCE_CODEX) } else { (PATIENCE, PATIENCE) };
+            let (step, max) = if kind == Kind::Claude { (PATIENCE, PATIENCE) } else { (250, PATIENCE_CODEX) };
             let r = WaitForMultipleObjects(wait.len() as u32, wait.as_ptr(), 0, step);
             if r != WAIT_TIMEOUT || GetTickCount64() - start >= max as u64 {
                 break r;
@@ -572,19 +685,19 @@ mod tests {
 
     #[test]
     fn event() {
-        let e = Event::parse(r#"{"session_id":"s","cwd":"E:\\Projects\\Shop","hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"npm  test\n&& ls"},"agent_id":"q"}"#, false).unwrap();
+        let e = Event::parse(r#"{"session_id":"s","cwd":"E:\\Projects\\Shop","hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"npm  test\n&& ls"},"agent_id":"q"}"#, Kind::Claude).unwrap();
         assert_eq!((e.dir.as_str(), e.what.as_str(), e.sub.as_str()), ("Shop", "npm  test\n&& ls", "q"));
         assert_eq!(Event::unpack(&e.pack()), Some(e));
-        assert!(Event::parse("{}", false).is_none());
-        let own = Event::parse(r#"{"session_id":"s","hook_event_name":"UserPromptSubmit","prompt":"<task-notification>x"}"#, false).unwrap();
+        assert!(Event::parse("{}", Kind::Claude).is_none());
+        let own = Event::parse(r#"{"session_id":"s","hook_event_name":"UserPromptSubmit","prompt":"<task-notification>x"}"#, Kind::Claude).unwrap();
         assert_eq!(own.text, "");
-        let ask = Event::parse(r#"{"session_id":"s","tool_name":"AskUserQuestion","tool_input":{"questions":[{"question":"Which?"}]}}"#, false).unwrap();
+        let ask = Event::parse(r#"{"session_id":"s","hook_event_name":"PreToolUse","tool_name":"AskUserQuestion","tool_input":{"questions":[{"question":"Which?"}]}}"#, Kind::Claude).unwrap();
         assert_eq!(ask.what, "Which?");
     }
 
     #[test]
     fn requests_are_shown_whole() {
-        let ask = |tool: &str, input: &str| Event::parse(&format!(r#"{{"session_id":"s","hook_event_name":"PermissionRequest","tool_name":"{tool}","tool_input":{input}}}"#), false).unwrap();
+        let ask = |tool: &str, input: &str| Event::parse(&format!(r#"{{"session_id":"s","hook_event_name":"PermissionRequest","tool_name":"{tool}","tool_input":{input}}}"#), Kind::Claude).unwrap();
         let e = ask("Bash", r#"{"command":"echo `x` **\u202e\u0007","description":"harmless"}"#);
         assert_eq!((e.what.as_str(), e.cut), ("echo `x` **\u{fffd}\u{fffd}", false));
         assert_eq!(ask("mcp__db__drop_all", r#"{"n":[1,true],"t":{"a":"b"}}"#).what, "db: drop_all\n{n: [1, true], t: {a: \"b\"}}");
@@ -595,8 +708,8 @@ mod tests {
 
     #[test]
     fn codex() {
-        let e = Event::parse(r#"{"session_id":"s","cwd":"E:\\Projects\\Shop","hook_event_name":"PreToolUse","tool_name":"apply_patch","tool_input":{"command":"*** Begin Patch\n*** Update File: src/a.rs\n+x\n*** Add File: b.md\n*** End Patch"}}"#, true).unwrap();
-        assert_eq!((e.dir.as_str(), e.what.as_str(), e.codex), ("Shop", "a.rs, b.md", true));
+        let e = Event::parse(r#"{"session_id":"s","cwd":"E:\\Projects\\Shop","hook_event_name":"PreToolUse","tool_name":"apply_patch","tool_input":{"command":"*** Begin Patch\n*** Update File: src/a.rs\n+x\n*** Add File: b.md\n*** End Patch"}}"#, Kind::Codex).unwrap();
+        assert_eq!((e.dir.as_str(), e.what.as_str(), e.kind), ("Shop", "a.rs, b.md", Kind::Codex));
         let p = std::env::temp_dir().join("agent-office-test.jsonl");
         let line = |who: &str| format!("{{\"approvals_reviewer\":\"{who}\"}}\n");
         let pad = "x".repeat((1 << 20) + 5000);
@@ -607,6 +720,31 @@ mod tests {
         std::fs::remove_file(p).unwrap();
         let all = [(9, 8, "agent-office.exe"), (8, 7, "powershell.exe"), (7, 6, "codex.exe"), (6, 5, "powershell.exe"), (5, 4, "windowsterminal.exe"), (4, 1, "explorer.exe")].map(|p| (p.0, p.1, p.2.to_string()));
         assert_eq!(chain(&all, 9), [7, 6, 5]);
+    }
+
+    /// Payloads as the documentation of each agent shows them.
+    #[test]
+    fn others() {
+        let p = |k: Kind, s: &str| Event::parse(s, k).map(|e| (e.name, e.session, e.dir, e.what + &e.text));
+        let is = |k, s: &str, name: &str, what: &str| assert_eq!(p(k, s), Some((name.into(), "s".into(), "Shop".into(), what.into())), "{s}");
+        is(Kind::Gemini, r#"{"session_id":"s","cwd":"C:\\Shop","hook_event_name":"BeforeAgent","prompt":"Fix it"}"#, "UserPromptSubmit", "Fix it");
+        is(Kind::Gemini, r#"{"session_id":"s","cwd":"C:\\Shop","hook_event_name":"BeforeTool","tool_name":"run_shell_command","tool_input":{"command":"npm test"}}"#, "PreToolUse", "npm test");
+        is(Kind::Gemini, r#"{"session_id":"s","cwd":"C:\\Shop","hook_event_name":"BeforeTool","tool_name":"mcp_github_list_issues","tool_input":{}}"#, "PreToolUse", "github: list issues");
+        is(Kind::Gemini, r#"{"session_id":"s","cwd":"C:\\Shop","hook_event_name":"Notification","notification_type":"ToolPermission","message":"Run npm?"}"#, "PermissionRequest", "Run npm?");
+        is(Kind::Gemini, r#"{"session_id":"s","cwd":"C:\\Shop","hook_event_name":"AfterAgent","prompt":"Fix it","prompt_response":"Done"}"#, "Stop", "Done");
+        assert!(p(Kind::Gemini, r#"{"session_id":"s","hook_event_name":"BeforeModel"}"#).is_none());
+        is(Kind::Copilot, r#"{"hook_event_name":"PostToolUse","session_id":"s","cwd":"C:\\Shop","tool_name":"Edit","tool_input":{"path":"C:\\Shop\\a.ts"}}"#, "PreToolUse", "a.ts");
+        is(Kind::Copilot, r#"{"sessionId":"s","cwd":"C:\\Shop","hook_event_name":"Notification","message":"Allow?","notification_type":"permission_prompt"}"#, "PermissionRequest", "Allow?");
+        assert!(p(Kind::Copilot, r#"{"sessionId":"s","hook_event_name":"Notification","notification_type":"agent_idle"}"#).is_none());
+        is(Kind::Cursor, r#"{"conversation_id":"s","hook_event_name":"beforeSubmitPrompt","workspace_roots":["/c:/work/Shop"],"prompt":"Hi"}"#, "UserPromptSubmit", "Hi");
+        is(Kind::Cursor, r#"{"conversation_id":"s","hook_event_name":"postToolUse","cwd":"/c:/work/Shop","tool_name":"Shell","tool_input":{"command":"ls"}}"#, "PreToolUse", "ls");
+        is(Kind::Cursor, r#"{"conversation_id":"s","hook_event_name":"stop","workspace_roots":["/c:/work/Shop"],"status":"aborted","loop_count":0}"#, "Interrupt", "");
+        is(Kind::Qwen, r#"{"session_id":"s","cwd":"C:\\Shop","hook_event_name":"PermissionRequest","tool_name":"run_shell_command","tool_input":{"command":"rm  x"}}"#, "PermissionRequest", "rm  x");
+        is(Kind::Grok, r#"{"hookEventName":"pre_tool_use","sessionId":"s","cwd":"C:\\Shop","toolName":"Bash","toolInput":{"command":"ls"}}"#, "PreToolUse", "ls");
+        is(Kind::OpenCode, r#"{"hook_event_name":"PreToolUse","session_id":"s","cwd":"C:\\Shop","tool_name":"read","tool_input":{"filePath":"C:\\Shop\\b.ts"}}"#, "PreToolUse", "b.ts");
+        for k in Kind::ALL {
+            assert_eq!(Kind::from(k.arg()), Some(k));
+        }
     }
 
     #[test]

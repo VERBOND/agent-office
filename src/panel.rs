@@ -1,16 +1,13 @@
 //! Everything on the walls that carries text: the task board, the floor sign and the limits.
-use crate::scene::{self, BOARD, NEAR, SCREEN, SIGN, SWITCH};
+use crate::font;
+use crate::scene::{self, BOARD, DOOR, NEAR, PLANKS, SIGN, SWITCH};
 use crate::team::{Stage, Step, Task, Who};
 use crate::ui::*;
-use crate::world::St;
 use crate::{edit, now, Act, App, Hit, MARGIN, TOP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN};
 
 const GOOD: u32 = 0x9fe08c;
 const BAD: u32 = 0xff938a;
-const AMBER: u32 = 0xffc56b;
-/// Floors on the sign at once.
-const SLOTS: usize = 4;
 
 enum Row<'a> {
     Task(&'a Task),
@@ -47,10 +44,12 @@ impl App {
         let mut hits = vec![];
         if self.board {
             self.near(&mut o, &mut hits);
+        } else if self.deco {
+            self.decorate(&mut o, &mut hits);
         } else {
             self.far(&mut o, &mut hits);
             self.sign(&mut o, &mut hits);
-            self.screen(&mut o, &mut hits);
+            self.planks(&mut hits);
             let (x, y, w, h) = self.area(SWITCH);
             self.arrow(&mut o, x + w / 2., y + h / 2., true, if self.hover == Some(Act::Toggle) { 0xd9604a } else { PAPER.dim });
             hits.push((0, (y - d(8.)) as i32, (x + w + d(4.)) as i32, (h + d(16.)) as i32, Act::Toggle));
@@ -129,73 +128,61 @@ impl App {
         hits.push((x as i32, y as i32, w as i32, h as i32, Act::Board));
     }
 
-    /// The sign over the door: the project and the floors. The door itself leads one floor up.
+    /// The door leads one floor up. Its sign is part of the room; only a name in letters the room
+    /// does not have is written over it.
     fn sign(&self, b: &mut Surf, hits: &mut Vec<Hit>) {
-        let d = |v: f32| (v * self.dpi).round();
-        let (x, y, w, h) = self.area(SIGN);
         let floors = &self.world.floors;
         let at = self.world.at;
         let hot = if let Some(Act::Floor(f)) = self.hover { Some(f) } else { None };
         let Some(f) = floors.get(hot.unwrap_or(at)) else { return };
-        let name = self.text.fit(&f.name, Font::Body, (w - d(6.)) as i32);
-        let tw = self.text.measure(&name, Font::Body, 4000).0 as f32;
-        let many = floors.len() > 1;
-        self.line(b, &name, Font::Body, AMBER, x + (w - tw) / 2., y + if many { h * 0.25 } else { h / 2. });
-        if !many {
-            return;
+        if font::width(&f.name).is_none() {
+            let (x, y, w, h) = self.area(SIGN);
+            let name = self.text.fit(&f.name, Font::Body, (w - 6. * self.dpi) as i32);
+            let tw = self.text.measure(&name, Font::Body, 4000).0 as f32;
+            self.line(b, &name, Font::Body, 0xfff0d2, x + (w - tw) / 2., y + h / 2.);
         }
-        let slots = floors.len().min(SLOTS);
-        let first = (at + 1).saturating_sub(slots / 2 + 1).min(floors.len() - slots);
-        let step = (w / slots as f32).min(d(24.));
-        let left = x + (w - step * slots as f32) / 2.;
-        for k in 0..slots {
-            let f = first + k;
-            let asks = self.world.agents.iter().any(|a| a.floor == f && a.st == St::Wait);
-            let (bg, ink, a) = match (asks, f == at, hot == Some(f)) {
-                (true, _, _) => (ACCENT, ON_ACCENT, 1.),
-                (_, true, _) => (AMBER, 0x1c171f, 1.),
-                (_, _, true) => (0x4a404e, INK, 1.),
-                _ => (0, DIM, 0.),
-            };
-            let (bx, by, q) = (left + k as f32 * step, y + h * 0.5, h * 0.45);
-            b.rrect(bx + self.dpi, by, step - 2. * self.dpi, q, 0., bg, a);
-            let t = (f + 1).to_string();
-            let tw = self.text.measure(&t, Font::Body, 400).0 as f32;
-            self.line(b, &t, Font::Body, ink, bx + (step - tw) / 2., by + q / 2.);
-            hits.push((bx as i32, (y + h * 0.45) as i32, step as i32, (h * 0.7) as i32, Act::Floor(f)));
+        if floors.len() > 1 {
+            for r in [SIGN, DOOR] {
+                let (x, y, w, h) = self.area(r);
+                hits.push((x as i32, y as i32, w as i32, h as i32, Act::Floor((at + 1) % floors.len())));
+            }
         }
-        let (dx, dy, dw, dh) = self.area((202, 24, 24, 34));
-        hits.push((dx as i32, dy as i32, dw as i32, dh as i32, Act::Floor((at + 1) % floors.len())));
     }
 
-    /// The screen over the kitchen: how much of the five-hour and of the weekly limit is used.
-    fn screen(&self, b: &mut Surf, hits: &mut Vec<Hit>) {
-        let d = |v: f32| (v * self.dpi).round();
-        let (x, y, w, h) = self.area(SCREEN);
-        let right = [x + w - d(52.), x + w - d(6.)];
-        let put = |b: &mut Surf, s: &str, f: Font, c: u32, end: f32, cy: f32| {
-            let tw = self.text.measure(s, f, 400).0 as f32;
-            self.line(b, s, f, c, end - tw, cy);
-        };
-        let cy = |k: usize| y + h * (0.18 + 0.32 * k as f32);
-        for (s, end) in ["5 h", "7 days"].into_iter().zip(right) {
-            put(b, s, Font::Body, DIM, end, cy(0));
-        }
+    /// The boards with the limits: a click signs in, or opens the numbers on the task board.
+    fn planks(&self, hits: &mut Vec<Hit>) {
         for (k, who) in [Who::Claude, Who::Codex].into_iter().enumerate() {
-            let (l, cy) = (&self.team.limits[who as usize], cy(k + 1));
-            self.line(b, who.name(), Font::Body, INK, x + d(6.), cy);
-            if l.out {
-                let act = Act::Login(who);
-                put(b, "Sign in", Font::Bold, if self.hover == Some(act) { 0xffb185 } else { ACCENT }, right[1], cy);
-                hits.push((x as i32, (cy - h * 0.16) as i32, w as i32, (h * 0.32) as i32, act));
-                continue;
-            }
-            for (v, end) in [l.hour, l.week].into_iter().zip(right) {
-                let s = v.map_or("–".into(), |v| format!("{v}%"));
-                put(b, &s, Font::Body, if v.is_none() { DIM } else if v >= Some(80) { ACCENT } else { GOOD }, end, cy);
+            let (x, y, w, h) = self.area(PLANKS[k]);
+            let act = if self.team.limits[who as usize].out { Act::Login(who) } else { Act::Board };
+            hits.push((x as i32, y as i32, w as i32, h as i32, act));
+        }
+    }
+
+    /// Changing the room: every thing in it is a button.
+    fn decorate(&self, b: &mut Surf, hits: &mut Vec<Hit>) {
+        let d = |v: f32| (v * self.dpi).round();
+        let (x, y, w, h) = self.area(BOARD);
+        for (s, k) in [("Click a thing", 0.2), ("to change it", 0.42)] {
+            let tw = self.text.measure(s, Font::Bold, 4000).0 as f32;
+            self.line(b, s, Font::Bold, CHALK.ink, x + (w - tw) / 2., y + h * k);
+        }
+        let (bw, by) = ((w - d(18.)) / 2., y + h - d(36.));
+        self.button(b, hits, CHALK, "Reset", Act::Reset, x + d(6.), by, bw);
+        self.button(b, hits, CHALK, "Done", Act::Done, x + d(12.) + bw, by, bw);
+        hits.push((x as i32, y as i32, w as i32, h as i32, Act::Inert));
+        let light = std::iter::once((Act::Light, &[scene::VIEW][..]));
+        for (act, spots) in light.chain(scene::PARTS.iter().map(|p| (Act::Part(p.0), p.2))) {
+            for r in spots {
+                let (x, y, w, h) = self.area(*r);
+                if self.hover == Some(act) {
+                    let z = self.zoom as f32;
+                    for (x, y, w, h) in [(x, y, w, z), (x, y + h - z, w, z), (x, y, z, h), (x + w - z, y, z, h)] {
+                        b.rrect(x, y, w, h, 0., 0xfff0d2, 0.9);
+                    }
+                }
+                hits.push((x as i32, y as i32, w as i32, h as i32, act));
             }
         }
-        hits.push((x as i32, y as i32, w as i32, h as i32, Act::Board));
     }
 
     /// The board from near: the field, every task and the numbers.

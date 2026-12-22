@@ -1,4 +1,6 @@
 //! The office itself: a 320x180 software-drawn picture. Everything is made of rectangles.
+use crate::font;
+use crate::team::Limits;
 use crate::world::{Agent, St, World, DESK};
 
 pub const W: i32 = 320;
@@ -6,8 +8,10 @@ pub const H: i32 = 180;
 const INK: u32 = 0x2b1f2b;
 /// Things on the wall that carry text, as x, y, w, h of the inner face.
 pub const BOARD: (i32, i32, i32, i32) = (77, 9, 114, 41);
-pub const SIGN: (i32, i32, i32, i32) = (197, 3, 38, 19);
-pub const SCREEN: (i32, i32, i32, i32) = (240, 4, 75, 26);
+pub const SIGN: (i32, i32, i32, i32) = (196, 3, 41, 17);
+/// The boards with the limits, one for each agent of the team, under a clock and a calendar.
+pub const PLANKS: [(i32, i32, i32, i32); 2] = [(240, 11, 76, 9), (240, 21, 76, 9)];
+pub const DOOR: (i32, i32, i32, i32) = (202, 24, 24, 48);
 pub const SWITCH: (i32, i32, i32, i32) = (2, 22, 8, 12);
 /// The board when we stand in front of it.
 pub const NEAR: (i32, i32, i32, i32) = (11, 9, 298, 158);
@@ -21,12 +25,77 @@ pub enum Time {
     Night,
 }
 
+/// How a floor is furnished: a number for each of `PARTS`, where 0 is what it comes with.
+pub type Look = [u8; PARTS.len()];
+/// Where to click on each part, and how many kinds there are. Small things come first.
+pub const PARTS: [(Part, u8, &[(i32, i32, i32, i32)]); 6] = [
+    (Part::Plant, 4, &[(183, 50, 18, 31), (213, 148, 18, 30)]),
+    (Part::Cat, 5, &[(280, 148, 24, 14)]),
+    (Part::Sofa, 6, &[(233, 102, 74, 26)]),
+    (Part::Rug, 6, &[(228, 120, 88, 50)]),
+    (Part::Walls, 8, &[(0, 0, W, 72)]),
+    (Part::Floor, 5, &[(0, 73, W, 107)]),
+];
+/// The window, where the light comes from.
+pub const VIEW: (i32, i32, i32, i32) = (WINDOW - 2, 8, 54, 49);
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Part {
+    Plant,
+    Cat,
+    Sofa,
+    Rug,
+    Walls,
+    Floor,
+}
+
+/// What is on the walls besides the people's own things.
+pub struct Deco<'a> {
+    pub look: Look,
+    pub limits: &'a [Limits; 2],
+    /// The floor whose name is on the sign, when the mouse is on the door.
+    pub hot: Option<usize>,
+    /// The agent whose sign-in is under the mouse.
+    pub login: Option<usize>,
+}
+
+impl Deco<'_> {
+    /// The kind of a part, from 0. `own` is what the floor comes with.
+    fn kind(&self, p: Part, own: usize) -> usize {
+        match self.look[p as usize] {
+            0 => own,
+            n => n as usize - 1,
+        }
+    }
+}
+
+/// The kind after the one that is there now.
+pub fn next_kind(look: &mut Look, p: Part, own: usize) {
+    let n = PARTS[p as usize].1;
+    let now = if look[p as usize] == 0 { own as u8 + 1 } else { look[p as usize] };
+    look[p as usize] = now % n + 1;
+}
+
+/// What a floor comes with, for each part. There is one cat, and it lives on the ground floor.
+pub fn own(p: Part, theme: usize, at: usize) -> usize {
+    match p {
+        Part::Walls | Part::Rug => theme,
+        Part::Cat if at > 0 => 4,
+        _ => 0,
+    }
+}
+
 /// Opaque 0xRRGGBB canvas with a clip on x.
 pub struct Canvas {
     pub w: i32,
     pub h: i32,
     pub px: Vec<u32>,
     clip: (i32, i32),
+}
+
+fn shade(c: u32, k: f32) -> u32 {
+    let f = |s: u32| ((c >> s & 255) as f32 * k).min(255.) as u32;
+    f(16) << 16 | f(8) << 8 | f(0)
 }
 
 fn mix(d: u32, s: u32, a: u32) -> u32 {
@@ -175,16 +244,30 @@ pub fn person(c: &mut Canvas, p: &Agent, x: i32, mut y: i32, o: &Pose) {
     }
 }
 
-/// Walls (plain, top, brick, panel, panel edge, panel gap) and rug (edge, pattern) of each floor.
-const THEME: [[u32; 8]; crate::world::THEMES] = [
-    [0xc98d74, 0xb87a66, 0xbd806a, 0x8e5751, 0xa56a5d, 0x7c4a48, 0x8c3f4d, 0xb0596a],
-    [0x9fb08c, 0x8a9c79, 0x93a481, 0x5f7560, 0x788e72, 0x506350, 0xb5673f, 0xcf8a5c],
-    [0x8fa9bd, 0x7c96ab, 0x839db2, 0x53687f, 0x6d849a, 0x46586d, 0x47508a, 0x6a74ad],
-    [0xd9b36c, 0xc49e5b, 0xcda662, 0x8f6a4a, 0xa98259, 0x7a583e, 0x5d7a4f, 0x7f9d6a],
+/// Walls: plain, top, brick, panel, panel edge, panel gap. The first four are what floors come with.
+const WALLS: [[u32; 6]; 8] = [
+    [0xc98d74, 0xb87a66, 0xbd806a, 0x8e5751, 0xa56a5d, 0x7c4a48],
+    [0x9fb08c, 0x8a9c79, 0x93a481, 0x5f7560, 0x788e72, 0x506350],
+    [0x8fa9bd, 0x7c96ab, 0x839db2, 0x53687f, 0x6d849a, 0x46586d],
+    [0xd9b36c, 0xc49e5b, 0xcda662, 0x8f6a4a, 0xa98259, 0x7a583e],
+    [0xb3a1c4, 0x9f8db1, 0xa897ba, 0x6f5f86, 0x8877a0, 0x5d4f72],
+    [0xe3b0a6, 0xcf9c93, 0xd8a69c, 0xa36a68, 0xbd817d, 0x8d5958],
+    [0x6a6570, 0x5b5661, 0x625d68, 0x413c48, 0x554f5c, 0x343039],
+    [0xe6dcc8, 0xd4c9b4, 0xddd2bd, 0x8a9a94, 0xa3b2ab, 0x76857f],
 ];
+/// Rug: edge, pattern.
+const RUGS: [[u32; 2]; 6] = [[0x8c3f4d, 0xb0596a], [0xb5673f, 0xcf8a5c], [0x47508a, 0x6a74ad], [0x5d7a4f, 0x7f9d6a], [0x3b323d, 0x6b5c6e], [0xc2912f, 0xe6c77a]];
+/// Two colours and the joints: oak, walnut, birch, tiles, carpet.
+const FLOORS: [[u32; 3]; 5] = [[0xb98658, 0xb17e52, 0x96683f], [0x7d5640, 0x74503b, 0x5b3d2e], [0xd9b98c, 0xd2b083, 0xb8956a], [0xd3cfc6, 0x8f9aa0, 0x7c868c], [0x6f7f86, 0x6a7980, 0x6a7980]];
+const SOFAS: [u32; 6] = [0x3b7f87, 0xa8473f, 0xc08a35, 0x5c7d4a, 0x6c5a96, 0x77727c];
+/// Fur, stripes, eyes. After the last one there is no cat.
+const CATS: [[u32; 3]; 4] = [[0xe59b4e, 0xc97c38, INK], [0x3f3946, 0x544c5c, 0xe6d45a], [0xf6eee2, 0xdac9b4, INK], [0x9a97a3, 0x77747f, INK]];
 
-fn room(c: &mut Canvas, theme: usize) {
-    let t = THEME[theme];
+fn room(c: &mut Canvas, d: &Deco, theme: usize) {
+    let t = WALLS[d.kind(Part::Walls, theme)];
+    let rug = RUGS[d.kind(Part::Rug, theme)];
+    let kind = d.kind(Part::Floor, 0);
+    let f = FLOORS[kind];
     c.r(t[0], 0, 0, W, 72);
     c.r(t[1], 0, 0, W, 5);
     for k in 0..6 {
@@ -201,10 +284,17 @@ fn room(c: &mut Canvas, theme: usize) {
     }
     c.r(0x5f3a3e, 0, 70, W, 3);
     for y in (73..H).step_by(9) {
-        c.r(if y / 9 % 2 == 1 { 0xb98658 } else { 0xb17e52 }, 0, y, W, 9);
-        c.r(0x96683f, 0, y + 8, W, 1);
-        for x in (y * 37 % 53..W).step_by(53) {
-            c.r(0x96683f, x, y, 1, 8);
+        c.r(f[(y / 9 % 2 == 0) as usize], 0, y, W, 9);
+        if kind == 3 {
+            for x in (y / 9 % 2 * 16..W).step_by(32) {
+                c.r(f[(y / 9 % 2) as usize], x + 16 - y / 9 % 2 * 32, y, 16, 9);
+            }
+        }
+        c.r(f[2], 0, y + 8, W, 1);
+        if kind < 3 {
+            for x in (y * 37 % 53..W).step_by(53) {
+                c.r(f[2], x, y, 1, 8);
+            }
         }
     }
     c.r(0xfff0d8, WINDOW - 2, 8, 54, 46);
@@ -222,13 +312,13 @@ fn room(c: &mut Canvas, theme: usize) {
         (0xf3c96b, 254, 59, 3, 1), (0xf3c96b, 264, 59, 3, 1), (0xf3c96b, 291, 59, 3, 1),
         (0x3b323d, 244, 32, 16, 18), (0x5b4d5e, 244, 32, 16, 4), (0xff8f4a, 256, 34, 2, 1), (0x1f1a21, 247, 40, 10, 8), (0xfff4e2, 250, 44, 4, 4),
         (0xd8dde0, 276, 40, 12, 10), (0xaab3b8, 285, 40, 3, 10), (0xe0a83e, 300, 45, 10, 5), (0xd9604a, 302, 42, 4, 4), (0x8fb35a, 306, 43, 3, 3),
-        (t[6], 228, 120, 88, 50), (0xe8c9a0, 230, 122, 84, 46), (t[6], 233, 125, 78, 40),
+        (rug[0], 228, 120, 88, 50), (0xe8c9a0, 230, 122, 84, 46), (rug[0], 233, 125, 78, 40),
     ] {
         c.r(k, x, y, w, h);
     }
     for x in (238..306).step_by(12) {
-        c.r(t[7], x, 128, 6, 2);
-        c.r(t[7], x, 160, 6, 2);
+        c.r(rug[1], x, 128, 6, 2);
+        c.r(rug[1], x, 160, 6, 2);
     }
 }
 
@@ -249,21 +339,119 @@ fn board(c: &mut Canvas, f: (i32, i32, i32, i32), ledge: bool) {
     }
 }
 
-/// The lit things above the door and the kitchen: dark glass in a metal frame.
-fn glass(c: &mut Canvas, f: (i32, i32, i32, i32)) {
+const CREAM: u32 = 0xfff0d2;
+
+/// A piece of wood on the wall. `lit` turns a colour into what it is in this light.
+fn plank(c: &mut Canvas, f: (i32, i32, i32, i32), lit: &impl Fn(u32) -> u32) {
     let (x, y, w, h) = f;
-    c.r(0x4b4350, x - 1, y - 1, w + 2, h + 2);
-    c.r(0x6e6474, x - 1, y - 1, w + 2, 1);
-    c.r(0x1c171f, x, y, w, h);
+    c.a(0, 60, x + 1, y + 1, w, h);
+    c.r(lit(0x6b4430), x, y, w, h);
+    c.r(lit(0x9a6a48), x, y, w, 1);
+    c.r(lit(0x4a2d20), x, y + h - 1, w, 1);
+    for k in 0..h / 4 {
+        let at = (x * 7 + k * 23) % (w - 20);
+        c.r(lit(0x613c2a), x + at.max(2), y + 2 + k * 4, 16, 1);
+    }
+    c.r(lit(0xc9a15e), x + 1, y + h / 2, 1, 1);
+    c.r(lit(0xc9a15e), x + w - 2, y + h / 2, 1, 1);
 }
 
-fn plant(c: &mut Canvas, x: i32, y: i32) {
+/// The name of the project over the door, the number of the floor on it.
+fn entrance(c: &mut Canvas, w: &World, d: &Deco, t: u32, lit: &impl Fn(u32) -> u32) {
+    let at = d.hot.unwrap_or(w.at);
+    let Some(f) = w.floors.get(at) else { return };
+    let (x, y, sw, sh) = SIGN;
+    for k in [x + 5, x + sw - 6] {
+        c.r(lit(0x3b323d), k, 0, 1, y);
+    }
+    plank(c, SIGN, lit);
+    let lines = font::lines(&f.name, sw - 4).unwrap_or_default();
+    let top = y + (sh - lines.len() as i32 * 7 + 2) / 2;
+    for (k, l) in lines.iter().enumerate() {
+        let lw = font::width(l).unwrap_or(0);
+        font::draw(c, l, CREAM, x + (sw - lw + 1) / 2, top + k as i32 * 7);
+    }
+    if w.floors.len() < 2 {
+        return;
+    }
+    let n = (at + 1).to_string();
+    let nw = font::width(&n).unwrap_or(0);
+    c.r(lit(0xe3bd62), 214 - nw / 2 - 3, 33, nw + 5, 9);
+    c.r(lit(0xb58f3f), 214 - nw / 2 - 3, 41, nw + 5, 1);
+    font::draw(c, &n, 0x33241b, 214 - nw / 2, 35);
+    // The lamp calls to another floor where someone waits.
+    let calls = w.agents.iter().any(|a| a.st == St::Wait && a.floor != w.at);
+    c.r(lit(0x3b323d), 210, 21, 8, 1);
+    c.r(if calls && t / 14 % 2 == 0 { 0xff9a5c } else { lit(0x6b5c62) }, 211, 22, 6, 2);
+    if calls {
+        c.glow(214., 24., 16., 0xff8f4a, 0.35, 0.8);
+    }
+}
+
+/// How much of the limits is used: under the clock the five hours, under the calendar the week.
+fn limits(c: &mut Canvas, d: &Deco, lit: &impl Fn(u32) -> u32) {
+    let ends = [PLANKS[0].0 + 47, PLANKS[0].0 + 72];
+    let wall = c.px[(6 * W + 262) as usize];
+    let ink = if (wall >> 8 & 255) > 105 { INK } else { CREAM };
+    let x = ends[0] - 17;
+    for (a, w) in [(2, 5), (1, 7), (0, 9), (0, 9), (0, 9), (0, 9), (0, 9), (1, 7), (2, 5)].iter().enumerate().map(|(k, v)| ((v.0, k as i32), v.1)) {
+        c.r(lit(0x3b323d), x + a.0, 1 + a.1, w, 1);
+        c.r(lit(0xfff4e2), x + a.0 + 1, 1 + a.1.clamp(1, 7), w - 2, 1);
+    }
+    c.r(INK, x + 4, 3, 1, 3);
+    c.r(0xc4452f, x + 4, 5, 3, 1);
+    font::draw(c, "5h", ink, ends[0] - 6, 3);
+    let x = ends[1] - 17;
+    c.r(lit(0x3b323d), x, 1, 9, 9);
+    c.r(lit(0xfff4e2), x + 1, 2, 7, 7);
+    c.r(lit(0xc4452f), x + 1, 2, 7, 2);
+    for k in 0..6 {
+        c.r(lit(if k == 4 { 0xc4452f } else { 0x8d8188 }), x + 2 + k % 3 * 2, 5 + k / 3 * 2, 1, 1);
+    }
+    font::draw(c, "7d", ink, ends[1] - 6, 3);
+    for (k, name) in ["Claude", "Codex"].iter().enumerate() {
+        let (f, l) = (PLANKS[k], &d.limits[k]);
+        for x in [f.0 + 6, f.0 + f.2 - 7] {
+            c.r(lit(0x3b323d), x, f.1 - 1, 1, 1);
+        }
+        plank(c, f, lit);
+        font::draw(c, name, CREAM, f.0 + 4, f.1 + 2);
+        let mut put = |s: &str, col: u32, end: i32| font::draw(c, s, col, end - font::width(s).unwrap_or(0), f.1 + 2);
+        if l.out {
+            put("Sign in", if d.login == Some(k) { 0xffd0a8 } else { 0xffa366 }, ends[1]);
+            continue;
+        }
+        for (v, end) in [l.hour, l.week].into_iter().zip(ends) {
+            match v {
+                Some(v) => put(&format!("{v}%"), if v >= 80 { 0xffa366 } else { 0xb4ec9c }, end),
+                None => put("-", 0xc9b49c, end),
+            }
+        }
+    }
+}
+
+fn plant(c: &mut Canvas, x: i32, y: i32, kind: usize) {
+    if kind == 3 {
+        return;
+    }
     c.a(0, 34, x - 5, y, 14, 2);
     c.r(0xf8ecdb, x - 3, y - 9, 9, 9);
     c.r(0xd9bfa3, x + 3, y - 9, 3, 9);
+    if kind == 1 {
+        for (a, b, w, h) in [(-1, -25, 5, 16), (-5, -20, 2, 6), (-5, -16, 4, 2), (6, -23, 2, 7), (4, -18, 4, 2)] {
+            c.r(0x4f8a55, x + a, y + b, w, h);
+            c.r(0x86b56c, x + a, y + b, 1, h);
+        }
+        c.r(0xf2a3b8, x, y - 27, 3, 2);
+        return;
+    }
     for (a, b, w, h) in [(-1, -22, 4, 14), (-7, -19, 6, 4), (4, -21, 7, 4), (-5, -26, 5, 5), (2, -28, 5, 6), (-9, -14, 7, 3), (4, -14, 7, 3)] {
         c.r(0x4a7d47, x + a, y + b, w, h);
         c.r(0x74a35a, x + a, y + b, w, 1);
+        if kind == 2 {
+            c.r(0xf2a3b8, x + a + 1, y + b - 1, 3, 3);
+            c.r(0xffe08a, x + a + 2, y + b, 1, 1);
+        }
     }
 }
 
@@ -307,11 +495,12 @@ fn desk(c: &mut Canvas, i: usize, p: Option<&Agent>) {
     }
 }
 
-fn sofa(c: &mut Canvas) {
+fn sofa(c: &mut Canvas, base: u32) {
+    let [back, light, seat, dark, arm] = [0.83, 1.18, 1., 0.7, 0.93].map(|k| shade(base, k));
     c.a(0, 51, 234, 127, 74, 3);
     for &(k, x, y, w, h) in &[
-        (0x2f6a70, 238, 102, 64, 16), (0x4b929a, 238, 102, 64, 2), (0x3b7f87, 240, 114, 60, 8), (0x4b929a, 240, 114, 60, 1), (0x28595f, 240, 122, 60, 5),
-        (0x28595f, 269, 104, 1, 18), (0x357780, 233, 108, 7, 19), (0x4b929a, 233, 108, 7, 2), (0x357780, 300, 108, 7, 19), (0x4b929a, 300, 108, 7, 2), (0xe0a83e, 241, 107, 8, 8),
+        (back, 238, 102, 64, 16), (light, 238, 102, 64, 2), (seat, 240, 114, 60, 8), (light, 240, 114, 60, 1), (dark, 240, 122, 60, 5),
+        (dark, 269, 104, 1, 18), (arm, 233, 108, 7, 19), (light, 233, 108, 7, 2), (arm, 300, 108, 7, 19), (light, 300, 108, 7, 2), (0xe0a83e, 241, 107, 8, 8),
     ] {
         c.r(k, x, y, w, h);
     }
@@ -326,12 +515,12 @@ fn table(c: &mut Canvas) {
     }
 }
 
-fn cat(c: &mut Canvas, t: u32) {
+fn cat(c: &mut Canvas, t: u32, [fur, stripe, eye]: [u32; 3]) {
     let b = (t / 40 % 2) as i32;
     c.a(0, 51, 284, 160, 20, 2);
     for &(k, x, y, w, h) in &[
-        (0xe59b4e, 286, 152 - b, 15, 8 + b), (0xc97c38, 290, 152 - b, 2, 4), (0xc97c38, 295, 152 - b, 2, 4), (0xe59b4e, 281, 152, 8, 7), (0xe59b4e, 281, 150, 2, 2),
-        (0xe59b4e, 286, 150, 2, 2), (INK, 282, 155, 2, 1), (INK, 286, 155, 2, 1), (0xfff4e2, 283, 157, 4, 2), (0xc97c38, 298, 158, 6, 2),
+        (fur, 286, 152 - b, 15, 8 + b), (stripe, 290, 152 - b, 2, 4), (stripe, 295, 152 - b, 2, 4), (fur, 281, 152, 8, 7), (fur, 281, 150, 2, 2),
+        (fur, 286, 150, 2, 2), (eye, 282, 155, 2, 1), (eye, 286, 155, 2, 1), (0xfff4e2, 283, 157, 4, 2), (stripe, 298, 158, 6, 2),
     ] {
         c.r(k, x, y, w, h);
     }
@@ -418,9 +607,10 @@ fn bubble(c: &mut Canvas, x: i32, y: i32, col: u32, kind: char, t: u32) {
     }
 }
 
-pub fn draw(c: &mut Canvas, w: &World, time: Time, near: bool) {
+pub fn draw(c: &mut Canvas, w: &World, time: Time, near: bool, d: &Deco) {
     let t = w.t;
-    room(c, w.floors.get(w.at).map_or(0, |f| f.theme));
+    let theme = w.floors.get(w.at).map_or(0, |f| f.theme);
+    room(c, d, theme);
     let here = || w.agents.iter().filter(|a| a.floor == w.at);
     enum E {
         Desk(usize),
@@ -431,8 +621,8 @@ pub fn draw(c: &mut Canvas, w: &World, time: Time, near: bool) {
         Plant(i32, i32),
     }
     let mut list = vec![(126, E::Sofa), (155, E::Table), (79, E::Plant(192, 80)), (176, E::Plant(222, 177))];
-    // There is one cat, and it lives on the ground floor.
-    if w.at == 0 {
+    let cats = CATS.get(d.kind(Part::Cat, own(Part::Cat, theme, w.at)));
+    if cats.is_some() {
         list.push((161, E::Cat));
     }
     list.extend(DESK.iter().enumerate().map(|(i, d)| (d.1 + 21, E::Desk(i))));
@@ -441,10 +631,10 @@ pub fn draw(c: &mut Canvas, w: &World, time: Time, near: bool) {
     for (_, e) in &list {
         match *e {
             E::Desk(i) => desk(c, i, here().find(|a| a.seat == i && !a.kid())),
-            E::Sofa => sofa(c),
-            E::Cat => cat(c, t),
+            E::Sofa => sofa(c, SOFAS[d.kind(Part::Sofa, 0)]),
+            E::Cat => cat(c, t, *cats.unwrap_or(&CATS[0])),
             E::Table => table(c),
-            E::Plant(x, y) => plant(c, x, y),
+            E::Plant(x, y) => plant(c, x, y, d.kind(Part::Plant, 0)),
             E::Man(i) => {
                 let p = &w.agents[i];
                 let (x, y, at) = (p.x.round() as i32, p.y.round() as i32, p.arrived());
@@ -498,8 +688,13 @@ pub fn draw(c: &mut Canvas, w: &World, time: Time, near: bool) {
         c.glow(252., 46., 24., 0xffc27a, k * 0.7, 0.9);
     }
     sky(c, time, t);
-    glass(c, SIGN);
-    glass(c, SCREEN);
+    // What has to be read is not as dark as the room.
+    let lit = |c: u32| {
+        let f = |k: u32| ((c >> k & 255) * ((ambient >> k & 255) + 255) / 510) << k;
+        f(16) | f(8) | f(0)
+    };
+    entrance(c, w, d, t, &lit);
+    limits(c, d, &lit);
     for p in here().filter(|p| p.arrived()) {
         let (x, y) = (p.x.round() as i32, p.y.round() as i32 - if p.style == 2 { 29 } else { 27 });
         if p.st == St::Wait {

@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 //! Agent Office: a tiny always-on-top pixel office. Plain Win32, no GPU, no browser.
 mod edit;
+mod font;
 mod hook;
 mod panel;
 mod run;
@@ -10,7 +11,8 @@ mod team;
 mod ui;
 mod world;
 
-use scene::{Canvas, Time};
+use hook::Kind;
+use scene::{Canvas, Deco, Look, Part, Time};
 use std::cell::RefCell;
 use std::ptr::{null, null_mut};
 use std::collections::HashMap;
@@ -58,6 +60,11 @@ enum Act {
     Again(u32),
     Drop(u32),
     Login(Who),
+    /// Changing the room.
+    Part(Part),
+    Light,
+    Reset,
+    Done,
 }
 
 /// What must happen outside the app borrow, because Windows calls back into us.
@@ -122,6 +129,9 @@ struct App {
     editing: bool,
     /// We stand in front of the task board.
     board: bool,
+    /// We are changing the room, and what every project has chosen.
+    deco: bool,
+    looks: HashMap<String, Look>,
     /// Text on the walls, laid over the pixel room.
     over: Surf,
     /// The field on the window, the opened task and how far the list is scrolled.
@@ -431,7 +441,10 @@ impl App {
         if self.open {
             let (new, old) = self.room.get_or_insert_with(|| (Canvas::new(scene::W, scene::H), Canvas::new(scene::W, scene::H)));
             std::mem::swap(new, old);
-            scene::draw(new, &self.world, time, self.board);
+            let look = self.world.floors.get(self.world.at).and_then(|f| self.looks.get(&f.root.to_lowercase())).copied().unwrap_or_default();
+            let hot = if let Some(Act::Floor(f)) = self.hover { Some(f) } else { None };
+            let login = if let Some(Act::Login(w)) = self.hover { Some(w as usize) } else { None };
+            scene::draw(new, &self.world, time, self.board, &Deco { look, limits: &self.team.limits, hot, login });
             if !force && self.ride.is_none() && new.px == old.px {
                 return;
             }
@@ -656,6 +669,7 @@ impl App {
     fn toggle(&mut self) {
         self.open = !self.open;
         self.board = false;
+        self.deco = false;
         self.world.animate = self.open;
         if !self.open {
             self.room = None;
@@ -743,10 +757,51 @@ impl App {
                 self.kill(dead);
                 self.pump();
             }
+            Some(Act::Part(p)) => {
+                let (at, look) = (self.world.at, self.look());
+                let own = scene::own(p, self.world.floors.get(at).map_or(0, |f| f.theme), at);
+                scene::next_kind(self.looks.entry(look).or_default(), p, own);
+                self.save_look();
+            }
+            Some(Act::Light) => {
+                let i = LIGHTS.iter().position(|l| *l == self.forced).unwrap_or(0);
+                self.forced = LIGHTS[(i + 1) % LIGHTS.len()];
+                self.save_look();
+            }
+            Some(Act::Reset) => {
+                self.looks.remove(&self.look());
+                self.forced = None;
+                self.save_look();
+            }
+            Some(Act::Done) => self.deco = false,
             None => self.world.sel = None,
         }
         self.refresh();
         After::Nothing
+    }
+
+    /// The key of this floor in `looks`.
+    fn look(&self) -> String {
+        self.world.floors.get(self.world.at).map_or(String::new(), |f| f.root.to_lowercase())
+    }
+
+    /// One line for the light, then one for each project: its numbers and its folder.
+    fn save_look(&self) {
+        let mut s = format!("{}\n", LIGHTS.iter().position(|l| *l == self.forced).unwrap_or(0));
+        for (root, look) in &self.looks {
+            s += &format!("{} {root}\n", look.map(|n| n.to_string()).concat());
+        }
+        let (file, part) = (self.file.with_file_name("look"), self.file.with_file_name("look.new"));
+        if file.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok()) && std::fs::write(&part, s).is_ok() {
+            let _ = std::fs::rename(&part, &file);
+        }
+    }
+
+    fn load_look(&mut self) {
+        let s = std::fs::read_to_string(self.file.with_file_name("look")).unwrap_or_default();
+        let mut lines = s.lines();
+        self.forced = lines.next().and_then(|l| l.parse().ok()).and_then(|i: usize| LIGHTS.get(i).copied()).flatten();
+        self.looks = lines.filter_map(look_line).collect();
     }
 
     fn set_dpi(&mut self, dpi: u32) {
@@ -754,6 +809,18 @@ impl App {
         self.text = Text::new(self.dpi);
         self.refresh();
     }
+}
+
+const LIGHTS: [Option<Time>; 4] = [None, Some(Time::Day), Some(Time::Eve), Some(Time::Night)];
+
+/// A project and its choices. Numbers from a newer version that we do not know count as untouched.
+fn look_line(l: &str) -> Option<(String, Look)> {
+    let (n, root) = l.split_once(' ')?;
+    let mut look = Look::default();
+    for (k, c) in n.chars().enumerate().take(look.len()) {
+        look[k] = c.to_digit(10).map(|v| v as u8).filter(|v| *v <= scene::PARTS[k].1)?;
+    }
+    Some((root.into(), look))
 }
 
 /// Opens the field for typing, or the folder dialog when there is no project yet.
@@ -797,31 +864,28 @@ unsafe fn quit(hwnd: HWND) {
 }
 
 /// Asks, then adds our hooks to the settings of the agents, or takes them out. True if the user agreed.
-unsafe fn connect(hwnd: HWND, on: bool) -> bool {
+unsafe fn connect(hwnd: HWND, who: &[Kind], on: bool) {
     let say = |s: &str, flags: u32| MessageBoxW(hwnd, wide(s).as_ptr(), wide("Agent Office").as_ptr(), flags | MB_TOPMOST | MB_SETFOREGROUND);
-    let who: Vec<Who> = if on { setup::missing() } else { vec![Who::Claude, Who::Codex] };
     let files: Vec<String> = who.iter().filter_map(|&w| Some(setup::file(w)?.display().to_string())).collect();
     if files.is_empty() {
-        say("Neither Claude Code nor Codex was found on this computer. Install one of them and start it once.", MB_ICONINFORMATION);
-        return false;
+        return;
     }
-    let files = files.join("\n");
+    let (names, files) = (who.iter().map(|w| w.name()).collect::<Vec<_>>().join(", "), files.join("\n"));
     let ask = if on {
-        format!("Connect Claude Code and Codex to the office?\n\nThis adds hooks to:\n{files}\n\nNothing else in them changes, and a copy of the first version is kept beside each. If you move this program later, connect again.")
+        format!("Connect to the office: {names}?\n\nThis adds hooks to:\n{files}\n\nNothing else in them changes, and a copy of the first version is kept beside each. If you move this program later, connect again.")
     } else {
-        format!("Disconnect Claude Code and Codex from the office?\n\nThis takes its hooks out of:\n{files}")
+        format!("Disconnect from the office: {names}?\n\nThis takes its hooks out of:\n{files}")
     };
     if say(&ask, MB_YESNO | MB_ICONQUESTION) != IDYES {
-        return false;
+        return;
     }
     let bad: Vec<String> = who.iter().filter_map(|&w| setup::set(w, on).err()).collect();
     if !bad.is_empty() {
         say(&format!("Not everything worked:\n\n{}", bad.join("\n")), MB_ICONWARNING);
     } else if on {
-        let codex = if who.contains(&Who::Codex) { "\n\nCodex runs new hooks only after you have looked at them and trusted them. It will ask you, or open its hooks settings." } else { "" };
+        let codex = if who.contains(&Kind::Codex) { "\n\nCodex runs new hooks only after you have looked at them and trusted them. It will ask you, or open its hooks settings." } else { "" };
         say(&format!("Connected. New sessions will walk in by themselves; those already open may need a restart.{codex}"), MB_ICONINFORMATION);
     }
-    true
 }
 
 /// Offers to connect at the first start, and again only when the program has moved.
@@ -829,7 +893,7 @@ unsafe fn welcome(hwnd: HWND, dir: &std::path::Path) {
     let (note, me) = (dir.join("welcome"), std::env::current_exe().unwrap_or_default().display().to_string());
     let seen = std::fs::read_to_string(&note).is_ok_and(|s| s == me);
     if !seen && !setup::missing().is_empty() {
-        connect(hwnd, true);
+        connect(hwnd, &setup::missing(), true);
         let _ = std::fs::create_dir_all(dir);
         let _ = std::fs::write(note, me);
     }
@@ -848,8 +912,8 @@ fn data_dir() -> std::path::PathBuf {
 
 /// Runs outside the app borrow, because the menu pumps messages itself.
 unsafe fn menu(hwnd: HWND) {
-    let Some((open, forced)) = with(|a| (a.open, a.forced)) else { return };
-    let (m, sub) = (CreatePopupMenu(), CreatePopupMenu());
+    let Some((open, forced, deco)) = with(|a| (a.open, a.forced, a.deco)) else { return };
+    let (m, sub, crew) = (CreatePopupMenu(), CreatePopupMenu(), CreatePopupMenu());
     let put = |m: HMENU, flags: u32, id: usize, s: &str| {
         AppendMenuW(m, MF_STRING | flags, id, wide(s).as_ptr());
     };
@@ -859,10 +923,15 @@ unsafe fn menu(hwnd: HWND) {
     put(sub, check(forced == Some(Time::Eve)), 12, "Evening");
     put(sub, check(forced == Some(Time::Night)), 13, "Night");
     put(m, 0, 1, if open { "Fold\tCtrl+Alt+O" } else { "Unfold\tCtrl+Alt+O" });
+    // A tick is on the ones that call this program; the ones that are not installed are grey.
+    let state: Vec<Option<bool>> = Kind::ALL.iter().map(|&k| setup::connected(k)).collect();
+    for (i, k) in Kind::ALL.iter().enumerate() {
+        put(crew, state[i].map_or(MF_GRAYED, check), 20 + i, k.name());
+    }
     put(m, MF_POPUP, sub as usize, "Office light");
+    put(m, check(deco), 6, "Change the room");
+    put(m, MF_POPUP, crew as usize, "Agents");
     put(m, 0, 4, "Add a project…");
-    let missing = !setup::missing().is_empty();
-    put(m, 0, 5, if missing { "Connect Claude Code and Codex…" } else { "Disconnect Claude Code and Codex…" });
     put(m, 0, 3, "Quit");
     let mut p = POINT { x: 0, y: 0 };
     GetCursorPos(&mut p);
@@ -873,9 +942,20 @@ unsafe fn menu(hwnd: HWND) {
         1 => drop(with(App::toggle)),
         3 => quit(hwnd),
         4 => drop(add_project(hwnd)),
-        5 => drop(connect(hwnd, missing)),
+        6 => drop(with(|a| {
+            if !a.open {
+                a.toggle();
+            }
+            (a.deco, a.board, a.world.sel) = (!deco, false, None);
+            a.refresh();
+        })),
+        20..=39 => {
+            let i = id as usize - 20;
+            connect(hwnd, &[Kind::ALL[i]], state[i] != Some(true));
+        }
         10..=13 => drop(with(|a| {
-            a.forced = [None, Some(Time::Day), Some(Time::Eve), Some(Time::Night)][id as usize - 10];
+            a.forced = LIGHTS[id as usize - 10];
+            a.save_look();
             a.refresh();
         })),
         _ => {}
@@ -1050,11 +1130,13 @@ fn alive(pid: u32) -> bool {
 
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("hook") {
-        return hook::run(std::env::args().nth(2).as_deref() == Some("codex"));
+        return hook::run(std::env::args().nth(2).map_or(Some(Kind::Claude), |s| Kind::from(&s)));
     }
     // The same without questions, for scripts.
     if let Some(on @ ("connect" | "disconnect")) = std::env::args().nth(1).as_deref() {
-        let bad: Vec<String> = [Who::Claude, Who::Codex].into_iter().filter_map(|w| setup::set(w, on == "connect").err()).collect();
+        let only = std::env::args().nth(2);
+        let who = Kind::ALL.into_iter().filter(|k| only.as_ref().is_none_or(|o| o == k.arg()));
+        let bad: Vec<String> = who.filter_map(|w| setup::set(w, on == "connect").err()).collect();
         bad.iter().for_each(|e| eprintln!("{e}"));
         std::process::exit(!bad.is_empty() as i32);
     }
@@ -1082,8 +1164,9 @@ fn main() {
             hwnd, dc: CreateCompatibleDC(null_mut()), bmp: null_mut(), old: null_mut(), bits: null_mut(), w: 0, h: 0, dpi, text: Text::new(dpi), world: World::new(),
             open: true, forced: None, zoom: 2, room_at: (0, 0), room: None, base: Surf::default(), pop: Surf::default(), pop_at: (0, 0), tail: None, hits: vec![], pop_hits: vec![], hover: None,
             rate: 0, on: (0, 0), ride: None, asking: false, shown: Default::default(),
-            team: Team::default(), runs: HashMap::new(), file, extra: None, draft: String::new(), editing: false, board: false, over: Surf::default(), field: (0, 0, 0, 0), unfold: None, scroll: 0, asked: 0, login: 0,
+            team: Team::default(), runs: HashMap::new(), file, extra: None, draft: String::new(), editing: false, board: false, deco: false, looks: HashMap::new(), over: Surf::default(), field: (0, 0, 0, 0), unfold: None, scroll: 0, asked: 0, login: 0,
         };
+        app.load_look();
         // A list that cannot be read is kept aside, not overwritten.
         if let Ok(s) = std::fs::read_to_string(&app.file) {
             match Team::load(&s) {
@@ -1110,5 +1193,23 @@ fn main() {
             DeleteObject(a.bmp as _);
             DeleteDC(a.dc);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn looks() {
+        assert_eq!(look_line("223472 c:\\my shop"), Some(("c:\\my shop".into(), [2, 2, 3, 4, 7, 2])));
+        for bad in ["", "223472", "9 x", "a x"] {
+            assert_eq!(look_line(bad), None, "{bad}");
+        }
+        let mut look = Look::default();
+        // From the cat it comes with, over all the others and no cat at all, back to the first.
+        let seen: Vec<u8> = (0..5).map(|_| { scene::next_kind(&mut look, Part::Cat, 0); look[Part::Cat as usize] }).collect();
+        assert_eq!(seen, [2, 3, 4, 5, 1]);
+        assert!(scene::PARTS.iter().enumerate().all(|(i, p)| p.0 as usize == i));
     }
 }
