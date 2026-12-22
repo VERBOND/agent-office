@@ -89,3 +89,6 @@ untracked files are not in it.
 - `data/tasks.json` the list. After a restart unfinished tasks are stopped, never started on their own.
 
 Tests: `cargo test`. Variables for trying it out beside a running office: `AGENT_OFFICE_NAME` (window), `AGENT_OFFICE_DATA`, `AGENT_OFFICE_CLAUDE`, `AGENT_OFFICE_CODEX`.
+
+## License
+[MIT](LICENSE)
