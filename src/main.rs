@@ -5,6 +5,7 @@ mod hook;
 mod panel;
 mod run;
 mod scene;
+mod setup;
 mod team;
 mod ui;
 mod world;
@@ -795,6 +796,56 @@ unsafe fn quit(hwnd: HWND) {
     }
 }
 
+/// Asks, then adds our hooks to the settings of the agents, or takes them out. True if the user agreed.
+unsafe fn connect(hwnd: HWND, on: bool) -> bool {
+    let say = |s: &str, flags: u32| MessageBoxW(hwnd, wide(s).as_ptr(), wide("Agent Office").as_ptr(), flags | MB_TOPMOST | MB_SETFOREGROUND);
+    let who: Vec<Who> = if on { setup::missing() } else { vec![Who::Claude, Who::Codex] };
+    let files: Vec<String> = who.iter().filter_map(|&w| Some(setup::file(w)?.display().to_string())).collect();
+    if files.is_empty() {
+        say("Neither Claude Code nor Codex was found on this computer. Install one of them and start it once.", MB_ICONINFORMATION);
+        return false;
+    }
+    let files = files.join("\n");
+    let ask = if on {
+        format!("Connect Claude Code and Codex to the office?\n\nThis adds hooks to:\n{files}\n\nNothing else in them changes, and a copy of the first version is kept beside each. If you move this program later, connect again.")
+    } else {
+        format!("Disconnect Claude Code and Codex from the office?\n\nThis takes its hooks out of:\n{files}")
+    };
+    if say(&ask, MB_YESNO | MB_ICONQUESTION) != IDYES {
+        return false;
+    }
+    let bad: Vec<String> = who.iter().filter_map(|&w| setup::set(w, on).err()).collect();
+    if !bad.is_empty() {
+        say(&format!("Not everything worked:\n\n{}", bad.join("\n")), MB_ICONWARNING);
+    } else if on {
+        let codex = if who.contains(&Who::Codex) { "\n\nCodex runs new hooks only after you have looked at them and trusted them. It will ask you, or open its hooks settings." } else { "" };
+        say(&format!("Connected. New sessions will walk in by themselves; those already open may need a restart.{codex}"), MB_ICONINFORMATION);
+    }
+    true
+}
+
+/// Offers to connect at the first start, and again only when the program has moved.
+unsafe fn welcome(hwnd: HWND, dir: &std::path::Path) {
+    let (note, me) = (dir.join("welcome"), std::env::current_exe().unwrap_or_default().display().to_string());
+    let seen = std::fs::read_to_string(&note).is_ok_and(|s| s == me);
+    if !seen && !setup::missing().is_empty() {
+        connect(hwnd, true);
+        let _ = std::fs::create_dir_all(dir);
+        let _ = std::fs::write(note, me);
+    }
+}
+
+/// Where the task list lives: beside `bin` in a folder of its own, else in the user's profile.
+fn data_dir() -> std::path::PathBuf {
+    let own = || {
+        let exe = std::env::current_exe().ok()?;
+        let bin = exe.parent()?;
+        bin.file_name()?.eq_ignore_ascii_case("bin").then(|| Some(bin.parent()?.join("data")))?
+    };
+    let home = || Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("AgentOffice"));
+    std::env::var_os("AGENT_OFFICE_DATA").map(Into::into).or_else(own).or_else(home).unwrap_or_default()
+}
+
 /// Runs outside the app borrow, because the menu pumps messages itself.
 unsafe fn menu(hwnd: HWND) {
     let Some((open, forced)) = with(|a| (a.open, a.forced)) else { return };
@@ -810,6 +861,8 @@ unsafe fn menu(hwnd: HWND) {
     put(m, 0, 1, if open { "Fold\tCtrl+Alt+O" } else { "Unfold\tCtrl+Alt+O" });
     put(m, MF_POPUP, sub as usize, "Office light");
     put(m, 0, 4, "Add a project…");
+    let missing = !setup::missing().is_empty();
+    put(m, 0, 5, if missing { "Connect Claude Code and Codex…" } else { "Disconnect Claude Code and Codex…" });
     put(m, 0, 3, "Quit");
     let mut p = POINT { x: 0, y: 0 };
     GetCursorPos(&mut p);
@@ -820,6 +873,7 @@ unsafe fn menu(hwnd: HWND) {
         1 => drop(with(App::toggle)),
         3 => quit(hwnd),
         4 => drop(add_project(hwnd)),
+        5 => drop(connect(hwnd, missing)),
         10..=13 => drop(with(|a| {
             a.forced = [None, Some(Time::Day), Some(Time::Eve), Some(Time::Night)][id as usize - 10];
             a.refresh();
@@ -998,6 +1052,12 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("hook") {
         return hook::run(std::env::args().nth(2).as_deref() == Some("codex"));
     }
+    // The same without questions, for scripts.
+    if let Some(on @ ("connect" | "disconnect")) = std::env::args().nth(1).as_deref() {
+        let bad: Vec<String> = [Who::Claude, Who::Codex].into_iter().filter_map(|w| setup::set(w, on == "connect").err()).collect();
+        bad.iter().for_each(|e| eprintln!("{e}"));
+        std::process::exit(!bad.is_empty() as i32);
+    }
     unsafe {
         let name = wide(&name());
         CreateMutexW(null(), 0, name.as_ptr());
@@ -1016,8 +1076,7 @@ fn main() {
             return;
         }
         let dpi = GetDpiForWindow(hwnd) as f32 / 96.;
-        // Beside `bin`, where the program lives.
-        let dir = std::env::var_os("AGENT_OFFICE_DATA").map(std::path::PathBuf::from).or_else(|| Some(std::env::current_exe().ok()?.parent()?.parent()?.join("data"))).unwrap_or_default();
+        let dir = data_dir();
         let file = dir.join("tasks.json");
         let mut app = App {
             hwnd, dc: CreateCompatibleDC(null_mut()), bmp: null_mut(), old: null_mut(), bits: null_mut(), w: 0, h: 0, dpi, text: Text::new(dpi), world: World::new(),
@@ -1039,6 +1098,7 @@ fn main() {
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         SetTimer(hwnd, SWEEP, 30000, None);
         with(App::ask_limits);
+        welcome(hwnd, &dir);
         RegisterHotKey(hwnd, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'O' as u32);
         let mut m: MSG = std::mem::zeroed();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {

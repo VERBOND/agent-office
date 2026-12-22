@@ -359,8 +359,8 @@ unsafe fn is_codex_app(pid: u32) -> bool {
     ok && String::from_utf16_lossy(&path[..n as usize]).contains("\\OpenAI.Codex_")
 }
 
-/// Just enough JSON to read hook events.
-#[derive(Debug)]
+/// Just enough JSON to read hook events and to change settings.
+#[derive(Debug, Clone, PartialEq)]
 pub enum Json {
     Str(String),
     Arr(Vec<Json>),
@@ -375,6 +375,21 @@ impl Json {
     pub fn parse(s: &str) -> Option<Json> {
         let mut p = Parser { s, i: 0 };
         p.value(0)
+    }
+
+    /// Only if there is nothing after the value, and the words are ones that JSON knows.
+    pub fn whole(s: &str) -> Option<Json> {
+        fn sound(j: &Json) -> bool {
+            match j {
+                Json::Str(_) => true,
+                Json::Arr(v) => v.iter().all(sound),
+                Json::Obj(v) => v.iter().all(|e| sound(&e.1)),
+                Json::Other(s) => matches!(s.as_str(), "true" | "false" | "null") || s.starts_with(|c: char| c == '-' || c.is_ascii_digit()) && s.parse::<f64>().is_ok(),
+            }
+        }
+        let mut p = Parser { s, i: 0 };
+        let j = p.value(0)?;
+        (p.peek().is_none() && sound(&j)).then_some(j)
     }
 
     pub fn get(&self, k: &str) -> &Json {
@@ -522,7 +537,8 @@ impl Parser<'_> {
                 b'n' => '\n',
                 b't' => '\t',
                 b'r' => '\r',
-                b'b' | b'f' => ' ',
+                b'b' => '\u{8}',
+                b'f' => '\u{c}',
                 b'"' | b'\\' | b'/' => c as char,
                 b'u' => {
                     let mut v = self.hex()?;

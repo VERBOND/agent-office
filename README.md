@@ -19,40 +19,23 @@ Written in Rust on the plain Win32 API: one small exe, about 5 MB of private mem
 > where you accept that, and keep your work in git. Sessions you start yourself keep their own permissions.
 
 ## Install
-Needs Windows 10 or 11, [Rust](https://rustup.rs), and Claude Code and/or Codex, signed in.
+Needs Windows 10 or 11 and Claude Code and/or Codex, signed in.
 
-```powershell
-cargo build --release
-mkdir bin; copy target\release\agent-office.exe bin\
-.\bin\agent-office.exe
-```
+1. Download `agent-office.exe` from the [latest release](https://github.com/VERBOND/agent-office/releases/latest)
+   and put it in a folder where it can stay.
+2. Start it and say yes when it offers to connect Claude Code and Codex.
+3. Codex runs new hooks only after you have trusted them, so look at them there when it asks.
 
-The office learns about sessions from hooks. There is no installer for them yet, so add them by hand.
+The program is not signed, so Windows may warn about an unknown publisher. You can also build it yourself
+with [Rust](https://rustup.rs): `cargo build --release`.
 
-**Claude Code**, in `~/.claude/settings.json`. Add the same entry for `UserPromptSubmit`, `PreToolUse`,
-`PostToolBatch`, `SubagentStop`, `Stop`, `StopFailure`, `Interrupt` and `SessionEnd`; `PermissionRequest`
-needs the long timeout, because it waits for your click:
+**What connecting does.** It adds hooks to `~/.claude/settings.json` and `~/.codex/hooks.json` that call
+`agent-office.exe hook`. The other settings stay (the file may be laid out anew), and a copy of the first
+version is kept beside each as `*.before-agent-office`. A file that is not plain JSON is left alone.
+If you move the program, connect again: right-click the office, or run `agent-office.exe connect`.
 
-```json
-{
-  "hooks": {
-    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "C:\\path\\to\\agent-office.exe", "args": ["hook"], "timeout": 3 }] }],
-    "PermissionRequest": [{ "hooks": [{ "type": "command", "command": "C:\\path\\to\\agent-office.exe", "args": ["hook"], "timeout": 3660 }] }]
-  }
-}
-```
-
-**Codex**, in `~/.codex/hooks.json`, for `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `SubagentStop` and `Stop`
-(`"timeout": 15, "async": true`), `Interrupt` and `SessionEnd` (`"timeout": 3`), and `PermissionRequest`
-(`"timeout": 660`). Codex asks you to trust new hooks before it runs them:
-
-```json
-{
-  "hooks": {
-    "PermissionRequest": [{ "hooks": [{ "type": "command", "command": "& 'C:\\path\\to\\agent-office.exe' hook codex | Out-String -Stream", "timeout": 660 }] }]
-  }
-}
-```
+**Uninstall.** Right-click the office, choose *Disconnect Claude Code and Codex…* (or run
+`agent-office.exe disconnect`), quit, and delete the exe and `%LOCALAPPDATA%\AgentOffice`.
 
 If the office is not running, the hooks do nothing and the agents ask in their own windows as usual.
 
@@ -86,7 +69,8 @@ untracked files are not in it.
 ## Files
 - `src/hook.rs` hook mode, `src/world.rs` people and floors, `src/scene.rs` drawing of the room
 - `src/run.rs` starts and stops the agents, reads limits; `src/panel.rs` board, sign and screen; `src/edit.rs` text field
-- `data/tasks.json` the list. After a restart unfinished tasks are stopped, never started on their own.
+- `src/setup.rs` connects and disconnects the hooks
+- `tasks.json` the list, in `%LOCALAPPDATA%\AgentOffice`, or in `data` beside the folder if the exe is in one called `bin`. After a restart unfinished tasks are stopped, never started on their own.
 
 Tests: `cargo test`. Variables for trying it out beside a running office: `AGENT_OFFICE_NAME` (window), `AGENT_OFFICE_DATA`, `AGENT_OFFICE_CLAUDE`, `AGENT_OFFICE_CODEX`.
 

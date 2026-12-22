@@ -546,7 +546,8 @@ fn read_parts(j: &Json, base: usize) -> Vec<Part> {
 const STAGES: [Stage; 7] = [Stage::Queue, Stage::Plan, Stage::Run, Stage::Check, Stage::Done, Stage::Fail, Stage::Stopped];
 const STEPS: [Step; 4] = [Step::Wait, Step::Run, Step::Done, Step::Fail];
 
-fn q(s: &str) -> String {
+/// A string as JSON.
+pub fn q(s: &str) -> String {
     let mut o = String::from("\"");
     for c in s.chars() {
         match c {
